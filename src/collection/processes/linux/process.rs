@@ -79,36 +79,53 @@ impl Stat {
     /// [here](https://manpages.ubuntu.com/manpages/noble/man5/proc_pid_stat.5.html) as a reference.
     fn from_file(mut f: File, buffer: &mut String) -> anyhow::Result<Stat> {
         // Since this is just one line, we can read it all at once. However,
-        // since it (technically) might have non-utf8 characters, we
-        // can't just use read_to_string.
-        f.read_to_end(unsafe { buffer.as_mut_vec() })?;
+        // `comm` may contain arbitrary non-UTF-8 bytes, so read into a byte
+        // buffer rather than bypassing `String`'s UTF-8 invariant.
+        let mut bytes = std::mem::take(buffer).into_bytes();
+        bytes.clear();
+        let result = f
+            .read_to_end(&mut bytes)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| Self::from_bytes(&bytes));
+        bytes.clear();
+        if let Ok(empty) = String::from_utf8(bytes) {
+            *buffer = empty;
+        }
+        result
+    }
 
-        // TODO: Is this needed?
-        let line = buffer.trim();
+    fn from_bytes(bytes: &[u8]) -> anyhow::Result<Stat> {
+        let line = bytes.trim_ascii();
 
         // Comm is represented by a string in parentheses (e.g. `(foo)`,
         // `((bar))`). To handle that second case, we need to find the
         // "last" closing parentheses.
         let (comm, rest) = {
             let start_paren = line
-                .find('(')
+                .iter()
+                .position(|&b| b == b'(')
                 .ok_or_else(|| anyhow!("start paren missing"))?;
 
             // So, we _could_ try and be smart and only parse a limited slice of
             // the string - however, there appears to be no ABI
             // guarantees of comm length anymore, so we just take the hit and do
-            // an rsplit over the full string.
+            // a reverse search over the full byte slice.
             //
             // Sources/discussion:
             // - https://man.archlinux.org/man/proc_pid_stat.5.en
             // - https://stackoverflow.com/questions/23534263/what-is-the-maximum-allowed-limit-on-the-length-of-a-process-name#comment138697304_23534499
             // - https://elixir.bootlin.com/linux/v7.1.3/source/fs/proc/array.c#L100
             // - https://github.com/ClementTsang/bottom/pull/2163#issuecomment-5017857303
-            let (comm, rest) = line[start_paren + 1..]
-                .rsplit_once(") ")
+            let after_start = &line[start_paren + 1..];
+            let end_paren = after_start
+                .windows(2)
+                .rposition(|window| window == b") ")
                 .ok_or_else(|| anyhow!("stat string is malformed"))?;
 
-            (comm.to_string(), rest)
+            let comm = String::from_utf8_lossy(&after_start[..end_paren]).into_owned();
+            let rest = std::str::from_utf8(&after_start[end_paren + 2..])?;
+
+            (comm, rest)
         };
 
         let mut rest = rest.split(' ');
@@ -182,69 +199,51 @@ pub(crate) struct Io {
 impl Io {
     #[inline]
     fn from_file(f: File, buffer: &mut String) -> anyhow::Result<Io> {
-        const NUM_FIELDS: u16 = 0; // Make sure to update this if you want more fields!
-        enum Fields {
-            ReadBytes,
-            WriteBytes,
-        }
-
-        let mut read_fields = 0;
         let mut reader = BufReader::new(f);
 
-        let mut read_bytes = 0;
-        let mut write_bytes = 0;
+        let mut read_bytes = None;
+        let mut write_bytes = None;
 
         // This saves us from doing a string allocation on each iteration
         // compared to `lines()`.
         while let Ok(bytes) = reader.read_line(buffer) {
             if bytes > 0 {
-                if buffer.is_empty() {
-                    // Empty, no need to clear.
-                    continue;
-                }
-
                 let mut parts = buffer.split_whitespace();
 
                 if let Some(field) = parts.next() {
-                    let curr_field = match field {
-                        "read_bytes:" => Fields::ReadBytes,
-                        "write_bytes:" => Fields::WriteBytes,
+                    match field {
+                        "read_bytes:" => {
+                            if let Some(value) = parts.next() {
+                                read_bytes = Some(value.parse::<u64>()?);
+                            }
+                        }
+                        "write_bytes:" => {
+                            if let Some(value) = parts.next() {
+                                write_bytes = Some(value.parse::<u64>()?);
+                            }
+                        }
                         _ => {
                             buffer.clear();
                             continue;
                         }
-                    };
-
-                    if let Some(value) = parts.next() {
-                        let value = value.parse::<u64>()?;
-                        match curr_field {
-                            Fields::ReadBytes => {
-                                read_bytes = value;
-                                read_fields += 1;
-                            }
-                            Fields::WriteBytes => {
-                                write_bytes = value;
-                                read_fields += 1;
-                            }
-                        }
                     }
                 }
 
+                buffer.clear();
+
                 // Quick short circuit if we have already read all the required
                 // fields.
-                if read_fields == NUM_FIELDS {
+                if read_bytes.is_some() && write_bytes.is_some() {
                     break;
                 }
-
-                buffer.clear();
             } else {
                 break;
             }
         }
 
         Ok(Io {
-            read_bytes,
-            write_bytes,
+            read_bytes: read_bytes.unwrap_or(0),
+            write_bytes: write_bytes.unwrap_or(0),
         })
     }
 }
@@ -411,12 +410,6 @@ pub(crate) struct Process {
     pub container_type: Option<&'static str>,
 }
 
-#[inline]
-fn reset(root: &mut PathBuf, buffer: &mut String) {
-    root.pop();
-    buffer.clear();
-}
-
 impl Process {
     /// Creates a new [`Process`] given a `/proc/<PID>` path. This may fail if
     /// the process no longer exists or there are permissions issues.
@@ -431,7 +424,8 @@ impl Process {
     /// buffer.
     #[inline]
     pub(crate) fn from_path(
-        pid_path: PathBuf, buffer: &mut String, process_data_request_kind: ProcessDataRequestKind,
+        mut pid_path: PathBuf, buffer: &mut String,
+        process_data_request_kind: ProcessDataRequestKind,
     ) -> anyhow::Result<(Process, Vec<PathBuf>)> {
         buffer.clear();
 
@@ -463,36 +457,31 @@ impl Process {
             Err(_) => (None, None),
         };
 
-        let mut root = pid_path;
-
-        // NB: Whenever you add a new stat, make sure to pop the root and clear
-        // the buffer!
+        // NB: Whenever you add a new stat, make sure to clear the buffer!
 
         // Stat is pretty long, do this first to pre-allocate up-front.
-        let stat =
-            open_at(&mut root, "stat", &pid_dir).and_then(|file| Stat::from_file(file, buffer))?;
-        reset(&mut root, buffer);
+        let stat = open_at(&pid_dir, "stat").and_then(|file| Stat::from_file(file, buffer))?;
+        buffer.clear();
 
-        let cmdline = if cmdline(&mut root, &pid_dir, buffer).is_ok() {
+        let cmdline = if cmdline(&pid_dir, buffer).is_ok() {
             // The clone will give a string with the capacity of the length of
             // buffer, don't worry.
             Some(buffer.clone())
         } else {
             None
         };
-        reset(&mut root, buffer);
+        buffer.clear();
 
-        let io = open_at(&mut root, "io", &pid_dir)
+        let io = open_at(&pid_dir, "io")
             .and_then(|file| Io::from_file(file, buffer))
             .ok();
-
-        reset(&mut root, buffer);
+        buffer.clear();
 
         let swap_bytes = if process_data_request_kind.get_swap && !stat.is_kernel_thread {
-            let bytes = open_at(&mut root, "status", &pid_dir)
+            let bytes = open_at(&pid_dir, "status")
                 .and_then(|file| get_swap_bytes(file, buffer))
                 .ok();
-            reset(&mut root, buffer);
+            buffer.clear();
             bytes
         } else {
             None
@@ -500,31 +489,36 @@ impl Process {
 
         let (pss_bytes, private_bytes) =
             if process_data_request_kind.get_smaps && !stat.is_kernel_thread {
-                let values = open_at(&mut root, "smaps_rollup", &pid_dir)
+                let values = open_at(&pid_dir, "smaps_rollup")
                     .and_then(|file| get_smaps_bytes(file, buffer))
                     .ok()
                     .unzip();
-                reset(&mut root, buffer);
+                buffer.clear();
                 values
             } else {
                 (None, None)
             };
 
         let container_type = if process_data_request_kind.get_container_type {
-            let container_type = open_at(&mut root, "cgroup", &pid_dir)
+            let container_type = open_at(&pid_dir, "cgroup")
                 .ok()
                 .and_then(|mut file| {
                     file.read_to_string(buffer).ok()?;
                     Some(container_type_from_cgroups(buffer))
                 })
                 .flatten();
-            reset(&mut root, buffer);
+            buffer.clear();
             container_type
         } else {
             None
         };
 
-        let threads = threads(&mut root, pid, process_data_request_kind.get_threads);
+        let threads = threads(
+            &mut pid_path,
+            &pid_dir,
+            pid,
+            process_data_request_kind.get_threads,
+        );
 
         Ok((
             Process {
@@ -545,31 +539,26 @@ impl Process {
 }
 
 #[inline]
-fn cmdline(root: &mut PathBuf, fd: &OwnedFd, buffer: &mut String) -> anyhow::Result<()> {
-    let _ = open_at(root, "cmdline", fd).map(|mut file| file.read_to_string(buffer))?;
+fn cmdline(fd: &OwnedFd, buffer: &mut String) -> anyhow::Result<()> {
+    let _ = open_at(fd, "cmdline").map(|mut file| file.read_to_string(buffer))?;
 
     Ok(())
 }
 
-/// Opens a path. Note that this function takes in a mutable root - this will
-/// mutate it to avoid allocations. You probably will want to pop the most
-/// recent child after if you need to use the buffer again.
+/// Opens a child path relative to `fd`.
 #[inline]
-fn open_at(root: &mut PathBuf, child: &str, fd: &OwnedFd) -> anyhow::Result<File> {
-    root.push(child);
-    let new_fd = rustix::fs::openat(fd, &*root, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+fn open_at(fd: &OwnedFd, child: &str) -> anyhow::Result<File> {
+    let new_fd = rustix::fs::openat(fd, child, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
 
     Ok(File::from(new_fd))
 }
 
 #[inline]
-fn threads(root: &mut PathBuf, pid: Pid, get_threads: bool) -> Vec<PathBuf> {
+fn threads(root: &mut PathBuf, pid_dir: &OwnedFd, pid: Pid, get_threads: bool) -> Vec<PathBuf> {
     if get_threads {
-        root.push("task");
-
         let Ok(task_dir) = rustix::fs::openat(
-            rustix::fs::CWD,
-            root.as_path(),
+            pid_dir,
+            "task",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         ) else {
@@ -577,6 +566,7 @@ fn threads(root: &mut PathBuf, pid: Pid, get_threads: bool) -> Vec<PathBuf> {
         };
 
         if let Ok(task) = rustix::fs::Dir::read_from(task_dir) {
+            root.push("task");
             let pid_str = pid.to_string();
 
             return task
@@ -587,7 +577,7 @@ fn threads(root: &mut PathBuf, pid: Pid, get_threads: bool) -> Vec<PathBuf> {
                     let file_name = file_name.trim();
 
                     if is_str_numeric(file_name) && file_name != pid_str {
-                        Some(root.join(file_name).to_path_buf())
+                        Some(root.join(file_name))
                     } else {
                         None
                     }
@@ -776,6 +766,166 @@ mod tests {
             None
         );
         assert_eq!(container_type_from_cgroups(""), None);
+    }
+
+    fn mock_stat_bytes(stat: &[u8]) -> anyhow::Result<Stat> {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(stat).unwrap();
+        file.rewind().unwrap();
+
+        Stat::from_file(file, &mut String::new())
+    }
+
+    fn mock_io_file(contents: &str) -> anyhow::Result<Io> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(contents.as_bytes())?;
+        file.rewind()?;
+
+        Io::from_file(file, &mut String::new())
+    }
+
+    #[test]
+    fn parse_non_utf8_comm() {
+        let raw = b"42 (foo\xffbar) R 1 2 3 4 -1 0 0 0 0 0 10 20 0 0 20 0 3 0 100 4096 12\n";
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(raw).unwrap();
+        file.rewind().unwrap();
+
+        let mut buffer = String::with_capacity(256);
+        let stat = Stat::from_file(file, &mut buffer).unwrap();
+
+        assert!(std::str::from_utf8(stat.comm.as_bytes()).is_ok());
+        assert_eq!(stat.comm, "foo\u{FFFD}bar");
+        assert_eq!(stat.state, 'R');
+        assert_eq!(stat.ppid, 1);
+        assert_eq!(stat.utime, 10);
+        assert_eq!(stat.stime, 20);
+        assert_eq!(stat.priority, 20);
+        assert_eq!(stat.nice, 0);
+        assert_eq!(stat.num_threads, 3);
+        assert_eq!(stat.start_time, 100);
+        assert_eq!(stat.vsize, 4096);
+        assert_eq!(stat.rss_bytes(), 12 * page_size());
+        assert!(buffer.is_empty());
+        assert!(buffer.capacity() >= 256);
+    }
+
+    #[test]
+    fn parse_non_utf8_comm_with_nested_parens() {
+        let raw = b"42 ((a\x80) b\xff) S 1 2 3 4 -1 0 0 0 0 0 10 20 0 0 20 0 3 0 100 4096 12\n";
+        let stat = mock_stat_bytes(raw).unwrap();
+        assert_eq!(stat.comm, "(a\u{FFFD}) b\u{FFFD}");
+        assert_eq!(stat.state, 'S');
+    }
+
+    #[test]
+    fn parse_non_utf8_stat_tail_is_an_error() {
+        let raw = b"42 (ok) \xff 1 2 3 4 -1 0 0 0 0 0 10 20 0 0 20 0 3 0 100 4096 12\n";
+        assert!(mock_stat_bytes(raw).is_err());
+    }
+
+    #[test]
+    fn open_at_uses_dirfd_after_directory_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("100");
+        let dir_b = tmp.path().join("200");
+        let dir_moved = tmp.path().join("100_old");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        std::fs::write(dir_a.join("stat"), b"original").unwrap();
+        std::fs::write(dir_b.join("stat"), b"replaced").unwrap();
+
+        let pid_dir = rustix::fs::openat(
+            rustix::fs::CWD,
+            dir_a.as_path(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+
+        std::fs::rename(&dir_a, &dir_moved).unwrap();
+        std::fs::rename(&dir_b, &dir_a).unwrap();
+
+        let mut file = open_at(&pid_dir, "stat").unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "original");
+    }
+
+    #[test]
+    fn threads_uses_dirfd_after_directory_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("100");
+        let dir_b = tmp.path().join("200");
+        let dir_moved = tmp.path().join("100_old");
+        std::fs::create_dir_all(dir_a.join("task/101")).unwrap();
+        std::fs::create_dir_all(dir_b.join("task/202")).unwrap();
+
+        let pid_dir = rustix::fs::openat(
+            rustix::fs::CWD,
+            dir_a.as_path(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+
+        std::fs::rename(&dir_a, &dir_moved).unwrap();
+        std::fs::rename(&dir_b, &dir_a).unwrap();
+
+        let mut root = dir_a.clone();
+        let found = threads(&mut root, &pid_dir, 100, true);
+        let names: Vec<_> = found
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert_eq!(names, vec!["101"]);
+    }
+
+    #[test]
+    fn parse_io_bytes_with_leading_blank_line_and_duplicate_field() {
+        let contents = "\nrchar: 100\nread_bytes: 111\nread_bytes: 1234\nwrite_bytes: 5678\ncancelled_write_bytes: 0\n";
+        let io = mock_io_file(contents).unwrap();
+        assert_eq!(io.read_bytes, 1234);
+        assert_eq!(io.write_bytes, 5678);
+
+        let reversed = "write_bytes: 5678\nread_bytes: 1234\n";
+        let io = mock_io_file(reversed).unwrap();
+        assert_eq!(io.read_bytes, 1234);
+        assert_eq!(io.write_bytes, 5678);
+    }
+
+    #[test]
+    fn parse_io_bytes_missing_fields_default_to_zero() {
+        let io = mock_io_file("rchar: 100\nread_bytes: 42\n").unwrap();
+        assert_eq!(io.read_bytes, 42);
+        assert_eq!(io.write_bytes, 0);
+    }
+
+    #[test]
+    fn invalid_io_bytes_is_an_error() {
+        assert!(mock_io_file("read_bytes: not_a_number\n").is_err());
+    }
+
+    #[test]
+    fn parse_io_bytes_stops_early_after_required_fields() {
+        let mut contents = String::from("rchar: 1\nread_bytes: 1234\nwrite_bytes: 5678\n");
+        for _ in 0..800 {
+            contents.push_str("cancelled_write_bytes: 0\n");
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        file.rewind().unwrap();
+        let mut probe = file.try_clone().unwrap();
+
+        let io = Io::from_file(file, &mut String::new()).unwrap();
+        assert_eq!(io.read_bytes, 1234);
+        assert_eq!(io.write_bytes, 5678);
+        let pos = probe.stream_position().unwrap();
+        assert!(
+            pos < contents.len() as u64,
+            "expected early exit before EOF ({}), got pos={pos}",
+            contents.len()
+        );
     }
 
     #[test]
