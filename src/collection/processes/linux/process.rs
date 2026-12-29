@@ -320,6 +320,10 @@ fn get_smaps_bytes(f: File, buffer: &mut String) -> anyhow::Result<(u64, u64)> {
         }
 
         buffer.clear();
+
+        if pss_kib.is_some() && private_clean_kib.is_some() && private_dirty_kib.is_some() {
+            break;
+        }
     }
 
     let pss_kib = pss_kib.ok_or_else(|| anyhow!("Pss field not found"))?;
@@ -732,6 +736,30 @@ mod tests {
         let contents = "Pss: invalid kB\nPrivate_Clean: 2 kB\nPrivate_Dirty: 3 kB\n";
 
         assert!(mock_smaps_file(contents).is_err());
+    }
+
+    #[test]
+    fn parse_smaps_rollup_stops_early_after_required_fields() {
+        let mut contents = String::from("Pss: 10 kB\nPrivate_Clean: 2 kB\nPrivate_Dirty: 3 kB\n");
+        for _ in 0..1000 {
+            contents.push_str("Locked: 0 kB\n");
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        file.rewind().unwrap();
+        let mut probe = file.try_clone().unwrap();
+
+        let (pss, priv_bytes) = get_smaps_bytes(file, &mut String::new()).unwrap();
+        assert_eq!((pss, priv_bytes), (10_240, 5_120));
+        let pos = probe.stream_position().unwrap();
+        assert!(
+            pos < contents.len() as u64,
+            "expected early exit before EOF ({}), got pos={pos}",
+            contents.len()
+        );
+
+        let clean_last = "Pss: 10 kB\nPrivate_Dirty: 3 kB\nPrivate_Clean: 2 kB\n";
+        assert_eq!(mock_smaps_file(clean_last).unwrap(), (10_240, 5_120));
     }
 
     #[test]
